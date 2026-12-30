@@ -1,3 +1,4 @@
+import os
 import random
 import sys
 import uvicorn
@@ -10,17 +11,27 @@ import chess
 import chess.engine
 import chess.pgn
 import chess.polyglot
+import torch
 from maia2 import model, inference
 
+# ===== 自动定位当前项目根目录（兼容普通 Python 与 PyInstaller .exe）=====
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(sys.executable)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+TAGGER_DIR = os.path.join(BASE_DIR, "tagger")
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+INDEX_HTML = os.path.join(STATIC_DIR, "index.html")
+STOCKFISH_PATH = os.path.join(BASE_DIR, "stockfish", "stockfish-windows-x86-64-universal.exe")
+BOOK_PATH = os.path.join(BASE_DIR, "Elo2400.bin")
+
 # 引入官方 Lichess tagger
-sys.path.insert(0, r"C:\chess\tagger")
+sys.path.insert(0, TAGGER_DIR)
 from model import Puzzle
 import cook
 
 # ===== 核心配置区 =====
-STOCKFISH_PATH = r"C:\chess\stockfish\stockfish-windows-x86-64-universal.exe"
-BOOK_PATH = r"C:\chess\Elo2400.bin"
-
 OPENING_PLIES = 10
 MIN_CHAIN_STEPS = 2
 MAX_CHAIN_STEPS = 5
@@ -54,15 +65,27 @@ REAL_TACTICAL_MOTIFS = {
     "mateIn2", "mateIn3", "mateIn4", "mateIn5", "promotion", "underPromotion",
 }
 
-# ===== 加载本地模型 =====
-print("正在加载 Maia-2 (GPU)、Stockfish、Elo2400 开局谱与 Lichess Tagger...")
-maia_model = model.from_pretrained(type="rapid", device="cuda")
+# ===== 启动前路径自检 =====
+for label, path in [
+    ("tagger 目录", TAGGER_DIR),
+    ("static 目录", STATIC_DIR),
+    ("前端 index.html", INDEX_HTML),
+    ("Stockfish 引擎", STOCKFISH_PATH),
+    ("开局谱 Elo2400.bin", BOOK_PATH),
+]:
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"未找到 {label}: {path}，请检查文件夹结构是否完整。")
+
+# ===== 加载本地模型（自动检测 GPU / CPU）=====
+device = "cuda" if torch.cuda.is_available() else "cpu"
+print(f"正在加载 Maia-2 ({device.upper()})、Stockfish、Elo2400 开局谱与 Lichess Tagger...")
+maia_model = model.from_pretrained(type="rapid", device=device)
 prepared = inference.prepare()
 engine = chess.engine.SimpleEngine.popen_uci(STOCKFISH_PATH)
 book_reader = chess.polyglot.open_reader(BOOK_PATH)
 
 app = FastAPI()
-app.mount("/static", StaticFiles(directory=r"C:\chess\static"), name="static")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # ===== 全局单人对局状态（本地使用）=====
 state = {
@@ -233,24 +256,28 @@ def ai_play_one_turn():
             mv = chess.Move.from_uci(move_uci)
             board_before = board.copy()
             board.push(mv)
-            ok, chain = extract_dynamic_chain(board, base_cp)
+            ok, chain = extract_dynamic_chain(board, base_cp, max_steps=state["max_chain_steps"])
             board.pop()
+
             if ok:
-                tags = tag_with_lichess(
-                    board_before,
-                    mv,
-                    chain["pv_moves"],
-                    cp=chain["best_cp"],
-                    puzzle_id=f"live_m{board_before.fullmove_number}",
-                )
+                try:
+                    tags = tag_with_lichess(
+                        board_before,
+                        mv,
+                        chain["pv_moves"],
+                        cp=chain["best_cp"],
+                        puzzle_id=f"live_m{board_before.fullmove_number}",
+                    )
+                except Exception as e:
+                    print(f"[警告] Lichess 打标失败，跳过此标签: {e}")
+                    tags = ["tactic"]
 
                 # 严格模式：如果禁用纯 hangingPiece，则必须带有真正的战术母题才豁免
                 if not state["allow_hanging_piece"] and "hangingPiece" in tags:
                     has_real_motif = any(t in REAL_TACTICAL_MOTIFS for t in tags)
                     if not has_real_motif:
-                        continue  # 跳过这个纯送无根子着法，继续扫描下一个候选
+                        continue
 
-                
                 chain_fen_after_mistake = board_before.copy()
                 chain_fen_after_mistake.push(mv)
                 chain.update({
@@ -283,9 +310,8 @@ def ai_play_one_turn():
 class NewGameReq(BaseModel):
     elo: int = 1500
     color: str = "w"
-    max_chain_steps: int = 5          # 新增：自选最大步数
-    allow_hanging_piece: bool = True  # 新增：是否允许纯 hangingPiece
-
+    max_chain_steps: int = 5
+    allow_hanging_piece: bool = True
 
 
 class MoveReq(BaseModel):
@@ -295,7 +321,7 @@ class MoveReq(BaseModel):
 # ===== API 路由 =====
 @app.get("/")
 def serve_index():
-    return FileResponse(r"C:\chess\static\index.html")
+    return FileResponse(INDEX_HTML)
 
 
 @app.post("/api/new_game")
@@ -409,7 +435,6 @@ def get_review():
     if state["active_chain"] is not None:
         items.append(state["active_chain"])
 
-    # 只序列化前端需要的字段
     clean_items = []
     for it in items:
         clean_items.append({
