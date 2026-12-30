@@ -99,6 +99,49 @@
       margin: 2px 4px 2px 0;
       font-size: 12px;
     }
+    /* 升变选择弹窗 */
+    .promo-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.6);
+      z-index: 999;
+      align-items: center;
+      justify-content: center;
+    }
+    .promo-box {
+      background: #262421;
+      border: 1px solid #4c4842;
+      border-radius: 8px;
+      padding: 16px;
+      text-align: center;
+      color: #fff;
+    }
+    .promo-pieces {
+      display: flex;
+      gap: 12px;
+      margin-top: 12px;
+    }
+    .promo-btn {
+      width: 64px;
+      height: 64px;
+      background: #f0d9b5;
+      border: 2px solid transparent;
+      border-radius: 6px;
+      cursor: pointer;
+      padding: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .promo-btn:hover {
+      border-color: #3692e7;
+      background: #fff2d6;
+    }
+    .promo-btn img {
+      width: 100%;
+      height: 100%;
+    }
   </style>
 </head>
 <body>
@@ -110,6 +153,18 @@
     <div class="panel">
       <h2>双脑教学引擎 v0.4</h2>
       <div class="controls">
+	<label>步数上限:
+          <select id="maxStepsSelect">
+            <option value="2">2 步</option>
+            <option value="3">3 步</option>
+            <option value="4">4 步</option>
+            <option value="5" selected>5 步</option>
+          </select>
+        </label>
+        <label style="display:flex;align-items:center;gap:4px;font-size:13px;">
+          <input type="checkbox" id="allowHanging" checked />
+          允许纯 hangingPiece
+        </label>
         <label>Elo:
           <select id="eloSelect">
             <option value="1200">1200</option>
@@ -132,6 +187,14 @@
 
       <div id="movesBox" class="moves-box"></div>
       <div id="reviewBox" class="review-box"></div>
+    </div>
+  </div>
+
+  <!-- 升变选择弹窗 -->
+  <div id="promoOverlay" class="promo-overlay">
+    <div class="promo-box">
+      <div style="font-size:15px;">选择升变棋子</div>
+      <div id="promoPieces" class="promo-pieces"></div>
     </div>
   </div>
 
@@ -182,6 +245,28 @@
       box.scrollTop = box.scrollHeight;
     }
 
+    function askPromotion(color) {
+      return new Promise((resolve) => {
+        const overlay = document.getElementById('promoOverlay');
+        const container = document.getElementById('promoPieces');
+        container.innerHTML = '';
+
+        ['q', 'r', 'b', 'n'].forEach((p) => {
+          const pieceKey = color + p.toUpperCase();
+          const btn = document.createElement('button');
+          btn.className = 'promo-btn';
+          btn.innerHTML = `<img src="${svgPieceTheme(pieceKey)}" alt="${p}" />`;
+          btn.onclick = () => {
+            overlay.style.display = 'none';
+            resolve(p);
+          };
+          container.appendChild(btn);
+        });
+
+        overlay.style.display = 'flex';
+      });
+    }
+
     function onDragStart(source, piece) {
       if (isReviewMode || isWaitingAI || game.game_over()) return false;
       if ((playerColor === 'w' && piece.search(/^b/) !== -1) ||
@@ -192,10 +277,25 @@
     }
 
     async function onDrop(source, target) {
-      // 忽略原地放下
       if (source === target) return 'snapback';
 
-      const move = game.move({ from: source, to: target, promotion: 'q' });
+      const pieceObj = game.get(source);
+      const isPawn = pieceObj && pieceObj.type === 'p';
+      const isPromoRank = (pieceObj && pieceObj.color === 'w' && target[1] === '8') ||
+                          (pieceObj && pieceObj.color === 'b' && target[1] === '1');
+
+      let promotion = 'q';
+      if (isPawn && isPromoRank) {
+        const testMove = game.move({ from: source, to: target, promotion: 'q' });
+        if (testMove === null) {
+          setStatus(`前端拦截非法着法: ${source} -> ${target}`);
+          return 'snapback';
+        }
+        game.undo();
+        promotion = await askPromotion(pieceObj.color);
+      }
+
+      const move = game.move({ from: source, to: target, promotion });
       if (move === null) {
         setStatus(`前端拦截非法着法: ${source} -> ${target}（当前轮到 ${game.turn() === 'w' ? '白方' : '黑方'}）`);
         return 'snapback';
@@ -214,6 +314,7 @@
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
           game.undo();
+          board.position(game.fen());
           setStatus(`后端拒绝着法: ${err.detail || res.status}`);
           return 'snapback';
         }
@@ -228,12 +329,12 @@
         }
       } catch (e) {
         game.undo();
+        board.position(game.fen());
         setStatus('网络或后端错误: ' + e.message);
       } finally {
         isWaitingAI = false;
       }
     }
-
     async function startNewGame() {
       isReviewMode = false;
       isWaitingAI = true;
@@ -242,27 +343,33 @@
 
       const elo = parseInt(document.getElementById('eloSelect').value, 10);
       playerColor = document.getElementById('colorSelect').value;
+      const maxSteps = parseInt(document.getElementById('maxStepsSelect').value, 10);
+      const allowHanging = document.getElementById('allowHanging').checked;
 
       setStatus('正在创建新对局...');
       try {
         const res = await fetch('/api/new_game', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ elo, color: playerColor })
+          body: JSON.stringify({
+            elo,
+            color: playerColor,
+            max_chain_steps: maxSteps,
+            allow_hanging_piece: allowHanging
+          })
         });
         const data = await res.json();
         game.load(data.fen);
         board.orientation(playerColor === 'w' ? 'white' : 'black');
         board.position(data.fen);
         renderMoves(data.san_history);
-        setStatus(`盲测已开始（目标 Elo ${elo}）— 轮到你`);
+        setStatus(`盲测已开始（目标 Elo ${elo}，上限 ${maxSteps} 步）— 轮到你`);
       } catch (e) {
         setStatus('创建新对局失败: ' + e.message);
       } finally {
         isWaitingAI = false;
       }
     }
-
     async function undoMove() {
       if (isWaitingAI) return;
       isReviewMode = false;
